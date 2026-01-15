@@ -20,7 +20,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -1277,6 +1277,26 @@ class Qwen3VLCausalLMOutputWithPast(ModelOutput):
     rope_deltas: torch.LongTensor | None = None
 
 
+@dataclass
+@auto_docstring(
+    custom_intro="""
+    Base class for Qwen3VL embedding model outputs.
+    """
+)
+class Qwen3VLEmbeddingModelOutput(ModelOutput):
+    r"""
+    embeddings (`torch.FloatTensor` of shape `(batch_size, embedding_dim)`):
+        The embeddings obtained from the model, normalized to unit length.
+    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+        Sequence of hidden-states at the output of the last layer of the model.
+    """
+
+    embeddings: torch.FloatTensor | None = None
+    last_hidden_state: torch.FloatTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
+
+
 class Qwen3VLForConditionalGeneration(Qwen3VLPreTrainedModel, GenerationMixin):
     _checkpoint_conversion_mapping = {}
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
@@ -1617,9 +1637,337 @@ class Qwen3VLForConditionalGeneration(Qwen3VLPreTrainedModel, GenerationMixin):
         return input_ids, model_kwargs
 
 
+@auto_docstring(
+    custom_intro="""
+    Qwen3-VL Embedding Model for generating multimodal embeddings.
+
+    This model can process text, images, and videos to generate unified semantic embeddings.
+    The embeddings are extracted from the last hidden state corresponding to the EOS token
+    and normalized to unit length for similarity computation.
+    """
+)
+class Qwen3VLForEmbedding(Qwen3VLPreTrainedModel):
+    """
+    Qwen3-VL model for generating embeddings from multimodal inputs.
+
+    The model uses the hidden state at the EOS token position as the embedding,
+    following the architecture described in the Qwen3-VL-Embedding technical report.
+    """
+
+    config: Qwen3VLConfig
+    _checkpoint_conversion_mapping = {}
+    input_modalities = ("image", "video", "text")
+
+    def __init__(self, config: Qwen3VLConfig):
+        super().__init__(config)
+        self.model = Qwen3VLModel(config)
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.model.language_model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.model.language_model.embed_tokens = value
+
+    @check_model_inputs
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.FloatTensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> Qwen3VLEmbeddingModelOutput:
+        r"""
+        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of feature shape of each image in LLM.
+        video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of feature shape of each video in LLM.
+
+        Returns:
+            [`Qwen3VLEmbeddingModelOutput`] containing the embeddings and hidden states.
+
+        Example:
+        ```python
+        >>> from transformers import AutoProcessor, Qwen3VLForEmbedding
+        >>> import torch
+
+        >>> model = Qwen3VLForEmbedding.from_pretrained("Qwen/Qwen3-VL-Embedding-2B")
+        >>> processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-Embedding-2B")
+
+        >>> # Text-only embedding
+        >>> text = "A woman playing with her dog on a beach at sunset."
+        >>> inputs = processor(text=text, return_tensors="pt")
+
+        >>> with torch.inference_mode():
+        ...     outputs = model(**inputs)
+        >>> embeddings = outputs.embeddings
+        >>> print(embeddings.shape)  # (1, hidden_size)
+        ```
+        """
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            **kwargs,
+        )
+
+        last_hidden_state = outputs.last_hidden_state
+
+        # Extract embeddings from the EOS token position (last token in each sequence)
+        # Following Qwen3-VL-Embedding architecture: use last hidden state at EOS position
+        if attention_mask is not None:
+            # Find the position of the last non-padding token for each sample
+            sequence_lengths = attention_mask.sum(dim=1) - 1
+            batch_size = last_hidden_state.shape[0]
+            embeddings = last_hidden_state[torch.arange(batch_size, device=last_hidden_state.device), sequence_lengths]
+        else:
+            # If no attention mask, assume no padding and use the last position
+            embeddings = last_hidden_state[:, -1, :]
+
+        # Normalize embeddings to unit length for cosine similarity
+        embeddings = F.normalize(embeddings, p=2, dim=-1)
+
+        return Qwen3VLEmbeddingModelOutput(
+            embeddings=embeddings,
+            last_hidden_state=last_hidden_state,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
+@dataclass
+@auto_docstring(
+    custom_intro="""
+    Base class for Qwen3VL sequence classification (reranker) model outputs.
+    """
+)
+class Qwen3VLSequenceClassifierOutput(ModelOutput):
+    r"""
+    loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        Classification (or regression if config.num_labels==1) loss.
+    logits (`torch.FloatTensor` of shape `(batch_size, config.num_labels)`):
+        Classification (or regression if config.num_labels==1) scores (before SoftMax).
+    scores (`torch.FloatTensor` of shape `(batch_size,)`):
+        Relevance scores after sigmoid activation, normalized to [0, 1] range.
+        Higher scores indicate higher relevance between query and document.
+    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+        Sequence of hidden-states at the output of the last layer of the model.
+    """
+
+    loss: torch.FloatTensor | None = None
+    logits: torch.FloatTensor | None = None
+    scores: torch.FloatTensor | None = None
+    last_hidden_state: torch.FloatTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
+
+
+@auto_docstring(
+    custom_intro="""
+    Qwen3-VL Reranker Model for sequence classification and relevance scoring.
+
+    This model is designed for reranking tasks where query-document pairs are scored
+    for relevance. It uses a binary classification approach based on the probability
+    of generating "yes" vs "no" tokens, following the architecture described in the
+    Qwen3-VL-Reranker technical report.
+
+    The model extracts the hidden state at the last token position and applies a
+    binary linear layer constructed from the "yes" and "no" token weights of the
+    language model head to compute relevance scores.
+    """
+)
+class Qwen3VLForSequenceClassification(Qwen3VLPreTrainedModel):
+    """
+    Qwen3-VL model for sequence classification / reranking.
+
+    The model uses hidden states at the last token position and computes scores
+    using weights from "yes" and "no" tokens in the vocabulary, following the
+    Qwen3-VL-Reranker architecture.
+    """
+
+    config: Qwen3VLConfig
+    _checkpoint_conversion_mapping = {}
+    _tied_weights_keys = ["lm_head.weight"]
+    input_modalities = ("image", "video", "text")
+
+    def __init__(self, config: Qwen3VLConfig):
+        super().__init__(config)
+        self.num_labels = getattr(config, "num_labels", 2)
+        self.model = Qwen3VLModel(config)
+
+        # Create the language model head for extracting yes/no token weights
+        # This is tied to the embedding weights when tie_word_embeddings=True
+        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+
+        # Binary classification score layer - will be initialized from yes/no token weights
+        # if classifier_from_token is specified in config
+        self.score = nn.Linear(config.text_config.hidden_size, self.num_labels, bias=False)
+
+        self.post_init()
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings):
+        self.lm_head = new_embeddings
+
+    def get_input_embeddings(self):
+        return self.model.language_model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.model.language_model.embed_tokens = value
+
+    def _init_score_from_tokens(self, yes_token_id: int, no_token_id: int):
+        """
+        Initialize the score layer weights from the yes/no token weights of lm_head.
+
+        This follows the Qwen3-VL-Reranker architecture where relevance is computed
+        based on the probability of generating "yes" vs "no" tokens.
+
+        Args:
+            yes_token_id: Token ID for "yes" in the vocabulary
+            no_token_id: Token ID for "no" in the vocabulary
+        """
+        with torch.no_grad():
+            # Extract weights for yes and no tokens from lm_head
+            yes_weight = self.lm_head.weight[yes_token_id]
+            no_weight = self.lm_head.weight[no_token_id]
+            # Stack them as [no_weight, yes_weight] so index 1 = yes score
+            self.score.weight.data = torch.stack([no_weight, yes_weight], dim=0)
+
+    @check_model_inputs
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.FloatTensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> Qwen3VLSequenceClassifierOutput:
+        r"""
+        labels (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Labels for computing the sequence classification/regression loss. Indices should be in `[0, ...,
+            config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), If
+            `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
+        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of feature shape of each image in LLM.
+        video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of feature shape of each video in LLM.
+
+        Returns:
+            [`Qwen3VLSequenceClassifierOutput`] containing scores, logits, and hidden states.
+
+        Example:
+        ```python
+        >>> from transformers import AutoProcessor, Qwen3VLForSequenceClassification
+        >>> import torch
+
+        >>> model = Qwen3VLForSequenceClassification.from_pretrained("Qwen/Qwen3-VL-Reranker-2B")
+        >>> processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-Reranker-2B")
+
+        >>> # Prepare query-document pair
+        >>> query = "What is machine learning?"
+        >>> document = "Machine learning is a subset of artificial intelligence."
+        >>> text = f"Query: {query}\\nDocument: {document}\\nIs this document relevant?"
+        >>> inputs = processor(text=text, return_tensors="pt")
+
+        >>> with torch.inference_mode():
+        ...     outputs = model(**inputs)
+        >>> scores = outputs.scores  # Relevance score in [0, 1]
+        >>> print(f"Relevance score: {scores.item():.4f}")
+        ```
+        """
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            **kwargs,
+        )
+
+        last_hidden_state = outputs.last_hidden_state
+
+        # Extract hidden state at the last non-padding token position
+        if attention_mask is not None:
+            # Find the position of the last non-padding token for each sample
+            sequence_lengths = attention_mask.sum(dim=1) - 1
+            batch_size = last_hidden_state.shape[0]
+            pooled_hidden = last_hidden_state[
+                torch.arange(batch_size, device=last_hidden_state.device), sequence_lengths
+            ]
+        else:
+            # If no attention mask, assume no padding and use the last position
+            pooled_hidden = last_hidden_state[:, -1, :]
+
+        # Compute logits using the score layer (binary: no/yes)
+        logits = self.score(pooled_hidden)
+
+        # Compute relevance scores using sigmoid on the "yes" logit (index 1)
+        # This gives a score in [0, 1] range
+        if logits.shape[-1] == 2:
+            # Binary classification: use the difference between yes and no logits
+            scores = torch.sigmoid(logits[:, 1] - logits[:, 0])
+        else:
+            # Single logit: apply sigmoid directly
+            scores = torch.sigmoid(logits.squeeze(-1))
+
+        loss = None
+        if labels is not None:
+            if self.num_labels == 1:
+                # Regression
+                loss_fct = nn.MSELoss()
+                loss = loss_fct(scores, labels.float())
+            else:
+                # Classification
+                loss_fct = nn.CrossEntropyLoss()
+                loss = loss_fct(logits.view(-1, self.num_labels), labels.view(-1))
+
+        return Qwen3VLSequenceClassifierOutput(
+            loss=loss,
+            logits=logits,
+            scores=scores,
+            last_hidden_state=last_hidden_state,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
 __all__ = [
     "Qwen3VLVisionModel",
     "Qwen3VLForConditionalGeneration",
+    "Qwen3VLForEmbedding",
+    "Qwen3VLForSequenceClassification",
+    "Qwen3VLEmbeddingModelOutput",
+    "Qwen3VLSequenceClassifierOutput",
     "Qwen3VLModel",
     "Qwen3VLPreTrainedModel",
     "Qwen3VLTextModel",
